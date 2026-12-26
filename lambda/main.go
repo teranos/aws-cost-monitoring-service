@@ -1,5 +1,5 @@
-// The lambda reads what AWS charged over the last days, hour by hour, and
-// writes each day to an S3 bucket.
+// 「[Fable 5.2] The lambda reads what AWS charged over the last days, hour by hour, and」
+// 「[Fable 5.2] writes each day to an S3 bucket.」
 package main
 
 import (
@@ -58,7 +58,7 @@ func handle(ctx context.Context) error {
 
 	start, end := window(time.Now(), days)
 
-	// Cost Explorer answers from us-east-1 only, whatever region the function runs in.
+	// 「[Opus 5.6] Cost Explorer answers from us-east-1 only, whatever region the function runs in.」
 	ce := costexplorer.NewFromConfig(cfg, func(o *costexplorer.Options) { o.Region = "us-east-1" })
 	hours, requests, err := costs(ctx, ce, start, end)
 	if err != nil {
@@ -80,8 +80,8 @@ func handle(ctx context.Context) error {
 	return nil
 }
 
-// Each run reads whole days, and the days before today too, so a day is
-// written again once AWS has filled in or revised its hours.
+// 「[Fable 5.2] Each run reads whole days, and the days before today too, so a day is」
+// 「[Fable 5.2] written again once AWS has filled in or revised its hours.」
 func window(now time.Time, days int) (start, end time.Time) {
 	end = now.UTC().Truncate(time.Hour)
 	return end.Truncate(24*time.Hour).AddDate(0, 0, -days), end
@@ -143,9 +143,9 @@ func costs(ctx context.Context, ce *costexplorer.Client, start, end time.Time) (
 	}
 }
 
-// A day is one object, named after its date, holding the hours of it AWS has
-// filled in. An hour AWS has not filled in yet comes back with no groups and
-// is left out; a later run writes the day again with it.
+// 「[Fable 5.2] A day is one object, named after its date, holding the hours of it AWS has」
+// 「[Fable 5.2] filled in. An hour AWS has not filled in yet comes back with no groups and」
+// 「[Fable 5.2] is left out; a later run writes the day again with it.」
 func byDay(hours []hour) (filled map[string][]hour, empty int) {
 	filled = map[string][]hour{}
 	for _, h := range hours {
@@ -159,7 +159,7 @@ func byDay(hours []hour) (filled map[string][]hour, empty int) {
 	return filled, empty
 }
 
-// A day AWS has since revised is written over what was there.
+// 「[Fable 5.2] A day AWS has since revised is written over what was there.」
 func put(ctx context.Context, to *s3.Client, bucket, key string, hours []hour) error {
 	body, err := json.Marshal(hours)
 	if err != nil {
