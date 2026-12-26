@@ -1,5 +1,5 @@
 # 「[Fable 5.2] The ci workflow, emitted to .github/workflows/ci.yml and never edited by hand:」
-#   nix eval --json --file ci/ci.nix | jq . > .github/workflows/ci.yml
+#   「[Fable 5.2] nix eval --json --file ci/ci.nix | jq . > .github/workflows/ci.yml」
 {
   name = "ci";
   on = {
