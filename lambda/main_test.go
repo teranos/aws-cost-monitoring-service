@@ -1,8 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
+
+	awscostv1 "github.com/teranos/aws-cost-monitoring-service/awscost/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func at(t *testing.T, said string) time.Time {
@@ -12,6 +18,17 @@ func at(t *testing.T, said string) time.Time {
 		t.Fatal(err)
 	}
 	return when
+}
+
+func charged(t *testing.T, began string, rows ...*awscostv1.Row) *awscostv1.Hour {
+	t.Helper()
+	start := at(t, began)
+	return &awscostv1.Hour{
+		PeriodStart: timestamppb.New(start),
+		PeriodEnd:   timestamppb.New(start.Add(time.Hour)),
+		Granularity: "HOURLY",
+		Rows:        rows,
+	}
 }
 
 func TestARunReadsWholeDays(t *testing.T) {
@@ -25,17 +42,50 @@ func TestARunReadsWholeDays(t *testing.T) {
 }
 
 func TestAnHourGoesToTheDayItBeganIn(t *testing.T) {
-	charged := []row{{Service: "Amazon Simple Storage Service", CostUSD: "0.01"}}
-	filled, empty := byDay([]hour{
-		{Start: at(t, "2026-12-25T23:00:00Z"), Rows: charged},
-		{Start: at(t, "2026-12-26T00:00:00Z"), Rows: charged},
-		{Start: at(t, "2026-12-26T01:00:00Z")},
-		{Start: at(t, "2026-12-26T02:00:00Z"), Rows: charged},
+	s3 := &awscostv1.Row{Service: "Amazon Simple Storage Service", CostUsd: "0.01"}
+	filled, empty := byDay([]*awscostv1.Hour{
+		charged(t, "2026-12-25T23:00:00Z", s3),
+		charged(t, "2026-12-26T00:00:00Z", s3),
+		charged(t, "2026-12-26T01:00:00Z"),
+		charged(t, "2026-12-26T02:00:00Z", s3),
 	})
 	if empty != 1 {
 		t.Errorf("%d hours were empty", empty)
 	}
-	if len(filled) != 2 || len(filled["2026/12/25.json"]) != 1 || len(filled["2026/12/26.json"]) != 2 {
+	if len(filled) != 2 || len(filled["2026/12/25.json"].GetHours()) != 1 || len(filled["2026/12/26.json"].GetHours()) != 2 {
 		t.Errorf("the days are %v", filled)
+	}
+}
+
+func TestADayIsWrittenUnderTheNamesTheProtoGives(t *testing.T) {
+	day := &awscostv1.Day{Hours: []*awscostv1.Hour{charged(t, "2026-12-26T00:00:00Z", &awscostv1.Row{
+		Service: "Amazon Simple Storage Service", UsageType: "EUC1-Requests-Tier1",
+		CostUsd: "0.0000054", Quantity: "1", Unit: "Requests",
+	})}}
+	body, err := file.Marshal(day)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var names map[string][]map[string]any
+	if err := json.Unmarshal(body, &names); err != nil {
+		t.Fatalf("%v in %s", err, body)
+	}
+	hour := names["hours"][0]
+	for _, name := range []string{"period_start", "period_end", "granularity", "estimated", "rows"} {
+		if _, has := hour[name]; !has {
+			t.Errorf("an hour has no %s in %s", name, body)
+		}
+	}
+	if hour["period_start"] != "2026-12-26T00:00:00Z" {
+		t.Errorf("period_start is %v", hour["period_start"])
+	}
+
+	read := &awscostv1.Day{}
+	if err := protojson.Unmarshal(body, read); err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(day, read) {
+		t.Errorf("read back %v, wrote %v", read, day)
 	}
 }
