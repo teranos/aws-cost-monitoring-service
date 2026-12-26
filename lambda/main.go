@@ -1,5 +1,5 @@
-// The lambda reads what AWS charged over the last two days, hour by hour, and
-// writes each hour to an S3 bucket.
+// The lambda reads what AWS charged over the last days, hour by hour, and
+// writes each day to an S3 bucket.
 package main
 
 import (
@@ -7,7 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/aws/aws-lambda-go/lambda"
@@ -18,10 +21,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
-// Each run reads the day before too, so an hour AWS had not filled in or has
-// since revised is written again.
-const window = 48 * time.Hour
-
 type row struct {
 	Service   string `json:"service"`
 	UsageType string `json:"usage_type"`
@@ -31,10 +30,11 @@ type row struct {
 }
 
 type hour struct {
-	Start     time.Time `json:"period_start"`
-	End       time.Time `json:"period_end"`
-	Estimated bool      `json:"estimated"`
-	Rows      []row     `json:"rows"`
+	Start       time.Time `json:"period_start"`
+	End         time.Time `json:"period_end"`
+	Granularity string    `json:"granularity"`
+	Estimated   bool      `json:"estimated"`
+	Rows        []row     `json:"rows"`
 }
 
 func main() {
@@ -46,14 +46,17 @@ func handle(ctx context.Context) error {
 	if bucket == "" {
 		return fmt.Errorf("BUCKET must be set")
 	}
+	days, err := strconv.Atoi(os.Getenv("DAYS"))
+	if err != nil || days < 1 {
+		return fmt.Errorf("DAYS=%q must be a whole number of days, 1 or more", os.Getenv("DAYS"))
+	}
 
 	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
 		return fmt.Errorf("load AWS config: %w", err)
 	}
 
-	end := time.Now().UTC().Truncate(time.Hour)
-	start := end.Add(-window)
+	start, end := window(time.Now(), days)
 
 	// Cost Explorer answers from us-east-1 only, whatever region the function runs in.
 	ce := costexplorer.NewFromConfig(cfg, func(o *costexplorer.Options) { o.Region = "us-east-1" })
@@ -63,25 +66,25 @@ func handle(ctx context.Context) error {
 	}
 
 	to := s3.NewFromConfig(cfg)
-	written, empty := 0, 0
-	for _, h := range hours {
-		// An hour AWS has not filled in yet comes back with no groups. It is
-		// not written, and the next run reads it again.
-		if len(h.Rows) == 0 {
-			empty++
-			continue
+	filled, empty := byDay(hours)
+	written := 0
+	for _, key := range slices.Sorted(maps.Keys(filled)) {
+		if err := put(ctx, to, bucket, key, filled[key]); err != nil {
+			return err
 		}
-		key, err := put(ctx, to, bucket, h)
-		if err != nil {
-			return fmt.Errorf("hour %s: %w", h.Start.Format(time.RFC3339), err)
-		}
-		fmt.Printf("wrote %s: %s, %d rows, estimated=%t\n",
-			key, h.Start.Format(time.RFC3339), len(h.Rows), h.Estimated)
-		written++
+		fmt.Printf("wrote %s: %d hours\n", key, len(filled[key]))
+		written += len(filled[key])
 	}
-	fmt.Printf("%s..%s: %d hours written, %d empty, from %d Cost Explorer requests\n",
-		start.Format(time.RFC3339), end.Format(time.RFC3339), written, empty, requests)
+	fmt.Printf("%s..%s: %d hours written in %d days, %d empty, from %d Cost Explorer requests\n",
+		start.Format(time.RFC3339), end.Format(time.RFC3339), written, len(filled), empty, requests)
 	return nil
+}
+
+// Each run reads whole days, and the days before today too, so a day is
+// written again once AWS has filled in or revised its hours.
+func window(now time.Time, days int) (start, end time.Time) {
+	end = now.UTC().Truncate(time.Hour)
+	return end.Truncate(24*time.Hour).AddDate(0, 0, -days), end
 }
 
 func costs(ctx context.Context, ce *costexplorer.Client, start, end time.Time) ([]hour, int, error) {
@@ -117,7 +120,7 @@ func costs(ctx context.Context, ce *costexplorer.Client, start, end time.Time) (
 				return nil, requests, fmt.Errorf("Cost Explorer hour end %q: %w",
 					aws.ToString(result.TimePeriod.End), err)
 			}
-			h := hour{Start: hStart, End: hEnd, Estimated: result.Estimated}
+			h := hour{Start: hStart, End: hEnd, Granularity: "HOURLY", Estimated: result.Estimated}
 			for _, g := range result.Groups {
 				if len(g.Keys) != 2 {
 					return nil, requests, fmt.Errorf("group at %s has keys %v, want service and usage type", key, g.Keys)
@@ -140,21 +143,35 @@ func costs(ctx context.Context, ce *costexplorer.Client, start, end time.Time) (
 	}
 }
 
-// An hour is one object, named after when it began, so an hour AWS has since
-// revised is written over what was there.
-func put(ctx context.Context, to *s3.Client, bucket string, h hour) (string, error) {
-	body, err := json.Marshal(h)
-	if err != nil {
-		return "", fmt.Errorf("encode: %w", err)
+// A day is one object, named after its date, holding the hours of it AWS has
+// filled in. An hour AWS has not filled in yet comes back with no groups and
+// is left out; a later run writes the day again with it.
+func byDay(hours []hour) (filled map[string][]hour, empty int) {
+	filled = map[string][]hour{}
+	for _, h := range hours {
+		if len(h.Rows) == 0 {
+			empty++
+			continue
+		}
+		key := h.Start.UTC().Format("2006/01/02") + ".json"
+		filled[key] = append(filled[key], h)
 	}
-	key := h.Start.UTC().Format("2006/01/02/15") + ".json"
+	return filled, empty
+}
+
+// A day AWS has since revised is written over what was there.
+func put(ctx context.Context, to *s3.Client, bucket, key string, hours []hour) error {
+	body, err := json.Marshal(hours)
+	if err != nil {
+		return fmt.Errorf("encode %s: %w", key, err)
+	}
 	if _, err := to.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:      aws.String(bucket),
 		Key:         aws.String(key),
 		Body:        bytes.NewReader(body),
 		ContentType: aws.String("application/json"),
 	}); err != nil {
-		return "", fmt.Errorf("write s3://%s/%s: %w", bucket, key, err)
+		return fmt.Errorf("write s3://%s/%s: %w", bucket, key, err)
 	}
-	return key, nil
+	return nil
 }
