@@ -5,7 +5,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -19,23 +18,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
 	cetypes "github.com/aws/aws-sdk-go-v2/service/costexplorer/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	awscostv1 "github.com/teranos/aws-cost-monitoring-service/awscost/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-type row struct {
-	Service   string `json:"service"`
-	UsageType string `json:"usage_type"`
-	CostUSD   string `json:"cost_usd"`
-	Quantity  string `json:"quantity"`
-	Unit      string `json:"unit"`
-}
-
-type hour struct {
-	Start       time.Time `json:"period_start"`
-	End         time.Time `json:"period_end"`
-	Granularity string    `json:"granularity"`
-	Estimated   bool      `json:"estimated"`
-	Rows        []row     `json:"rows"`
-}
+// 「[Fable 5.2] A day is written as proto/awscost says: proto3 JSON, under the names the proto gives its fields.」
+var file = protojson.MarshalOptions{UseProtoNames: true, EmitUnpopulated: true}
 
 func main() {
 	lambda.Start(handle)
@@ -72,8 +61,8 @@ func handle(ctx context.Context) error {
 		if err := put(ctx, to, bucket, key, filled[key]); err != nil {
 			return err
 		}
-		fmt.Printf("wrote %s: %d hours\n", key, len(filled[key]))
-		written += len(filled[key])
+		fmt.Printf("wrote %s: %d hours\n", key, len(filled[key].Hours))
+		written += len(filled[key].Hours)
 	}
 	fmt.Printf("%s..%s: %d hours written in %d days, %d empty, from %d Cost Explorer requests\n",
 		start.Format(time.RFC3339), end.Format(time.RFC3339), written, len(filled), empty, requests)
@@ -87,7 +76,7 @@ func window(now time.Time, days int) (start, end time.Time) {
 	return end.Truncate(24*time.Hour).AddDate(0, 0, -days), end
 }
 
-func costs(ctx context.Context, ce *costexplorer.Client, start, end time.Time) ([]hour, int, error) {
+func costs(ctx context.Context, ce *costexplorer.Client, start, end time.Time) ([]*awscostv1.Hour, int, error) {
 	input := &costexplorer.GetCostAndUsageInput{
 		TimePeriod: &cetypes.DateInterval{
 			Start: aws.String(start.Format(time.RFC3339)),
@@ -101,7 +90,7 @@ func costs(ctx context.Context, ce *costexplorer.Client, start, end time.Time) (
 		},
 	}
 
-	var hours []hour
+	var hours []*awscostv1.Hour
 	requests := 0
 	for {
 		out, err := ce.GetCostAndUsage(ctx, input)
@@ -120,16 +109,21 @@ func costs(ctx context.Context, ce *costexplorer.Client, start, end time.Time) (
 				return nil, requests, fmt.Errorf("Cost Explorer hour end %q: %w",
 					aws.ToString(result.TimePeriod.End), err)
 			}
-			h := hour{Start: hStart, End: hEnd, Granularity: "HOURLY", Estimated: result.Estimated}
+			h := &awscostv1.Hour{
+				PeriodStart: timestamppb.New(hStart),
+				PeriodEnd:   timestamppb.New(hEnd),
+				Granularity: "HOURLY",
+				Estimated:   result.Estimated,
+			}
 			for _, g := range result.Groups {
 				if len(g.Keys) != 2 {
 					return nil, requests, fmt.Errorf("group at %s has keys %v, want service and usage type", key, g.Keys)
 				}
 				cost, quantity := g.Metrics["UnblendedCost"], g.Metrics["UsageQuantity"]
-				h.Rows = append(h.Rows, row{
+				h.Rows = append(h.Rows, &awscostv1.Row{
 					Service:   g.Keys[0],
 					UsageType: g.Keys[1],
-					CostUSD:   aws.ToString(cost.Amount),
+					CostUsd:   aws.ToString(cost.Amount),
 					Quantity:  aws.ToString(quantity.Amount),
 					Unit:      aws.ToString(quantity.Unit),
 				})
@@ -146,22 +140,25 @@ func costs(ctx context.Context, ce *costexplorer.Client, start, end time.Time) (
 // 「[Fable 5.2] A day is one object, named after its date, holding the hours of it AWS has」
 // 「[Fable 5.2] filled in. An hour AWS has not filled in yet comes back with no groups and」
 // 「[Fable 5.2] is left out; a later run writes the day again with it.」
-func byDay(hours []hour) (filled map[string][]hour, empty int) {
-	filled = map[string][]hour{}
+func byDay(hours []*awscostv1.Hour) (filled map[string]*awscostv1.Day, empty int) {
+	filled = map[string]*awscostv1.Day{}
 	for _, h := range hours {
 		if len(h.Rows) == 0 {
 			empty++
 			continue
 		}
-		key := h.Start.UTC().Format("2006/01/02") + ".json"
-		filled[key] = append(filled[key], h)
+		key := h.PeriodStart.AsTime().UTC().Format("2006/01/02") + ".json"
+		if filled[key] == nil {
+			filled[key] = &awscostv1.Day{}
+		}
+		filled[key].Hours = append(filled[key].Hours, h)
 	}
 	return filled, empty
 }
 
 // 「[Fable 5.2] A day AWS has since revised is written over what was there.」
-func put(ctx context.Context, to *s3.Client, bucket, key string, hours []hour) error {
-	body, err := json.Marshal(hours)
+func put(ctx context.Context, to *s3.Client, bucket, key string, day *awscostv1.Day) error {
+	body, err := file.Marshal(day)
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", key, err)
 	}

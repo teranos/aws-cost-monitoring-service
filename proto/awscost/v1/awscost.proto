@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+// "what if i want to kind of lock down things that are like the boundary about aws-cost-monitoring-service ?"
+//
+// 「[Fable 5.2] What the lambda writes to its bucket, which is all a reader has of it.」
+// 「[Fable 5.2] A day is one object, s3://<bucket>/YYYY/MM/DD.json, named after its UTC date.」
+// 「[Fable 5.2] The object is a Day, written as proto3 JSON under the field names given here.」
+
+package awscost.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/teranos/aws-cost-monitoring-service/awscost/v1;awscostv1";
+
+// 「[Fable 5.2] Day holds the hours of one UTC day that AWS has filled in.」
+// 「[Fable 5.2] An hour AWS has not filled in yet is not in it; a later run writes the day again with it.」
+message Day {
+  repeated Hour hours = 1;
+}
+
+// "so we keep hourly reading right"
+// 「[Fable 5.2] Hour is what AWS charged from period_start until period_end.」
+message Hour {
+  google.protobuf.Timestamp period_start = 1;
+  google.protobuf.Timestamp period_end = 2;
+
+  // 「[Fable 5.2] The granularity Cost Explorer was asked for: HOURLY.」
+  string granularity = 3;
+
+  // 「[Fable 5.2] As Cost Explorer said of the hour.」
+  bool estimated = 4;
+
+  repeated Row rows = 5;
+}
+
+// 「[Fable 5.2] Row is one usage type of one service in the hour.」
+message Row {
+  string service = 1;
+  string usage_type = 2;
+
+  // 「[Fable 5.2] The amount of UnblendedCost, as the decimal AWS gave.」
+  string cost_usd = 3;
+
+  // 「[Fable 5.2] The amount of UsageQuantity, as the decimal AWS gave, counted in unit.」
+  string quantity = 4;
+  string unit = 5;
+}

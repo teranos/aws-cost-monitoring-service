@@ -8,6 +8,8 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.33.5
 	github.com/aws/aws-sdk-go-v2/service/costexplorer v1.72.0
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.3
+	github.com/teranos/aws-cost-monitoring-service/awscost v0.0.0-20261226201458-9abda0d4fdac
+	google.golang.org/protobuf v1.36.11
 )
 
 require (
