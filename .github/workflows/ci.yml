@@ -1,0 +1,69 @@
+{
+  "jobs": {
+    "awscost": {
+      "runs-on": "ubuntu-latest",
+      "steps": [
+        {
+          "uses": "actions/checkout@v5"
+        },
+        {
+          "uses": "actions/setup-go@v6",
+          "with": {
+            "go-version-file": "awscost/go.mod"
+          }
+        },
+        {
+          "uses": "bufbuild/buf-action@v1",
+          "with": {
+            "format": true,
+            "lint": true,
+            "pr_comment": false,
+            "push": false,
+            "version": "1.76.0"
+          }
+        },
+        {
+          "run": "go generate ./...\ngit diff --exit-code -- .\ntest -z \"$(git status --porcelain -- .)\"\ngo vet ./...\n",
+          "working-directory": "awscost"
+        }
+      ]
+    },
+    "lambda": {
+      "runs-on": "ubuntu-latest",
+      "steps": [
+        {
+          "uses": "actions/checkout@v5"
+        },
+        {
+          "uses": "actions/setup-go@v6",
+          "with": {
+            "go-version-file": "lambda/go.mod"
+          }
+        },
+        {
+          "run": "test -z \"$(gofmt -l .)\"\ngo vet ./...\ngo test ./...\n",
+          "working-directory": "lambda"
+        }
+      ]
+    },
+    "workflows": {
+      "runs-on": "ubuntu-latest",
+      "steps": [
+        {
+          "uses": "actions/checkout@v5"
+        },
+        {
+          "uses": "cachix/install-nix-action@v31"
+        },
+        {
+          "run": "for f in ci/*.nix; do\n  nix eval --json --file \"$f\" | jq . | diff - \".github/workflows/$(basename \"$f\" .nix).yml\"\ndone\n"
+        }
+      ]
+    }
+  },
+  "name": "ci",
+  "on": {
+    "pull_request": {},
+    "push": {}
+  }
+}
